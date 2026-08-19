@@ -2,12 +2,12 @@ import warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 import os
-import shutil
 import re
 import tempfile
 from pathlib import Path
 from dotenv import load_dotenv
 import streamlit as st
+import chromadb
 
 load_dotenv()
 
@@ -47,10 +47,13 @@ def load_and_clean_document(file_path: Path):
         doc.page_content = text.strip()
     return docs
 
-# Vector DB Creation Setup
-def setup_vector_db(uploaded_file):
-    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(uploaded_file.name).suffix) as tmp_file:
-        tmp_file.write(uploaded_file.getvalue())
+# 2. VECTOR DB CREATION SETUP (Cached to prevent re-building on user input)
+@st.cache_resource(show_spinner=False)
+def setup_vector_db(file_bytes, file_name):
+    # Save uploaded file bytes to a temporary file
+    suffix = Path(file_name).suffix
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_file:
+        tmp_file.write(file_bytes)
         tmp_path = Path(tmp_file.name)
 
     docs = load_and_clean_document(tmp_path)
@@ -65,14 +68,13 @@ def setup_vector_db(uploaded_file):
     )
     chunks = splitter.split_documents(docs)
 
-    db_path = "Chroma_DB_Universal"
-    if os.path.exists(db_path):
-        shutil.rmtree(db_path)
+    # Use EphemeralClient (In-Memory) to avoid SQLite file locking on Cloud servers
+    ephemeral_client = chromadb.EphemeralClient()
 
     vector_db = Chroma.from_documents(
         documents=chunks,
         embedding=embed_model,
-        persist_directory=db_path,
+        client=ephemeral_client,
         collection_name="rag_collection"
     )
 
@@ -116,7 +118,10 @@ with st.sidebar:
 
     if uploaded_file and uploaded_file.name != st.session_state.processed_file:
         with st.spinner("Processing document and generating vector index..."):
-            retriever, llm = setup_vector_db(uploaded_file)
+            # Pass raw bytes and name to facilitate caching
+            file_bytes = uploaded_file.getvalue()
+            retriever, llm = setup_vector_db(file_bytes, uploaded_file.name)
+            
             st.session_state.retriever = retriever
             st.session_state.llm = llm
             st.session_state.processed_file = uploaded_file.name
@@ -151,13 +156,9 @@ if user_query := st.chat_input("Ask a question about your document..."):
     if not st.session_state.retriever or not st.session_state.llm:
         st.error("Please upload a file from the sidebar first.")
     else:
-        # Extract to local variables and assert non-None status for Pylance type checking
         retriever = st.session_state.retriever
         llm = st.session_state.llm
         
-        assert retriever is not None
-        assert llm is not None
-
         st.session_state.messages.append({"role": "user", "content": user_query})
         with st.chat_message("user"):
             st.markdown(user_query)
